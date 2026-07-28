@@ -174,4 +174,4 @@ doesn't ship `flock(1)`.
 
 ## License
 
-MIT © 2026 Marcin Dudek
+MIT © 2026 [Marcin Dudek](https://marcindudek.dev)
