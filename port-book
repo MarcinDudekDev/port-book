@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# port-book — a tiny port registry, so two projects never fight over a port.
+#
+# Records which local port belongs to which project/service in a JSON file.
+# It is a ledger of what is CLAIMED, not a scanner of what is LISTENING —
+# see `ports`/`lsof` for the latter. The two answer different questions:
+# a booked port with nothing running is still yours; an unbooked port with
+# something on it is a collision waiting to happen.
+#
+# Requires: bash 3.2+, jq
+
+set -euo pipefail
+
+REGISTRY="${PORT_BOOK_REGISTRY:-$HOME/.port-registry.json}"
+PORT_MIN="${PORT_BOOK_MIN:-8001}"
+PORT_MAX="${PORT_BOOK_MAX:-8999}"
+LOCKDIR="${REGISTRY}.lock"
+TODAY=$(date +%Y-%m-%d)
+
+command -v jq >/dev/null 2>&1 || { echo "port-book: jq is required (brew install jq)" >&2; exit 1; }
+
+mkdir -p "$(dirname "$REGISTRY")"
+[[ -f "$REGISTRY" ]] || echo '{}' > "$REGISTRY"
+
+# --- locking -----------------------------------------------------------------
+# mkdir is atomic on every POSIX filesystem; flock(1) is absent on macOS.
+# Without this, two concurrent `get` calls can hand out the same port.
+lock() {
+    local waited=0
+    until mkdir "$LOCKDIR" 2>/dev/null; do
+        if (( waited >= 50 )); then
+            echo "port-book: could not acquire lock at $LOCKDIR after 5s." >&2
+            echo "  If no other port-book is running, remove it: rmdir '$LOCKDIR'" >&2
+            exit 1
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT INT TERM
+}
+
+# Write via temp file + mv so an interrupted run can never truncate the registry.
+commit_registry() {
+    mv "${REGISTRY}.tmp" "$REGISTRY"
+}
+
+# --- validation --------------------------------------------------------------
+valid_port() {
+    local p="$1"
+    [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 ))
+}
+
+require_port() {
+    valid_port "$1" || { echo "port-book: '$1' is not a valid port (1-65535)" >&2; exit 2; }
+}
+
+require_name() {
+    [[ -n "$1" ]] || { echo "port-book: ${2} must not be empty" >&2; exit 2; }
+}
+
+usage() {
+    cat <<'EOF'
+Usage: port-book <command> [args]
+
+Commands:
+  list                            Show all booked ports
+  get <project> [service]         Get/assign port for project (default service: "main")
+  set <port> <project> [service]  Register a specific port for a project
+  free <port>                     Release a port
+  check <port>                    Check if a port is booked
+
+Examples:
+  port-book get my-api                 # -> 8001  (prints the port, nothing else)
+  port-book get my-api worker          # -> 8002  (same project, second service)
+  port-book get my-api                 # -> 8001  (idempotent: same answer, always)
+  port-book set 3000 my-frontend web   # register a port you don't get to choose
+  port-book check 8001
+  port-book free 8001
+  port-book list
+
+Scripting:
+  `get` prints ONLY the port on stdout, so it composes:
+      PORT=$(port-book get my-api) && python -m http.server "$PORT"
+
+Environment:
+  PORT_BOOK_REGISTRY   registry path   (default: ~/.port-registry.json)
+  PORT_BOOK_MIN        low  end of the auto-assign range (default: 8001)
+  PORT_BOOK_MAX        high end of the auto-assign range (default: 8999)
+EOF
+    exit "${1:-1}"
+}
+
+cmd_list() {
+    local count
+    count=$(jq 'length' "$REGISTRY")
+    if [[ "$count" -eq 0 ]]; then
+        echo "No ports booked."
+        return
+    fi
+    printf "%-6s %-25s %-15s %s\n" "PORT" "PROJECT" "SERVICE" "BOOKED"
+    printf "%-6s %-25s %-15s %s\n" "----" "-------" "-------" "------"
+    jq -r 'to_entries[] | [.key, .value.project, .value.service, .value.booked] | @tsv' "$REGISTRY" | \
+        sort -t$'\t' -k1 -n | \
+        while IFS=$'\t' read -r port project service booked; do
+            printf "%-6s %-25s %-15s %s\n" "$port" "$project" "$service" "$booked"
+        done
+}
+
+cmd_get() {
+    local project="${1:-}" service="${2:-main}"
+    require_name "$project" "project name"
+
+    lock
+
+    # Idempotent: an existing booking for this project+service wins.
+    local existing
+    existing=$(jq -r --arg p "$project" --arg s "$service" \
+        'to_entries | map(select(.value.project == $p and .value.service == $s)) | .[0].key // empty' \
+        "$REGISTRY")
+
+    if [[ -n "$existing" ]]; then
+        echo "$existing"
+        return
+    fi
+
+    local taken port
+    taken=$(jq -r 'keys[]' "$REGISTRY")
+
+    for port in $(seq "$PORT_MIN" "$PORT_MAX"); do
+        if ! grep -qx "$port" <<<"$taken"; then
+            jq --arg port "$port" --arg proj "$project" --arg svc "$service" --arg date "$TODAY" \
+                '. + {($port): {"project": $proj, "service": $svc, "booked": $date}}' \
+                "$REGISTRY" > "${REGISTRY}.tmp"
+            commit_registry
+            echo "$port"
+            return
+        fi
+    done
+
+    echo "port-book: no available ports in range $PORT_MIN-$PORT_MAX" >&2
+    echo "  Free one (port-book free <port>) or widen the range (PORT_BOOK_MAX)." >&2
+    exit 1
+}
+
+cmd_set() {
+    local port="${1:-}" project="${2:-}" service="${3:-main}"
+    require_port "$port"
+    require_name "$project" "project name"
+
+    lock
+
+    # Refuse to steal a port from a different project. Same project = re-affirm.
+    local existing_project
+    existing_project=$(jq -r --arg p "$port" '.[$p].project // empty' "$REGISTRY")
+    if [[ -n "$existing_project" && "$existing_project" != "$project" ]]; then
+        echo "port-book: port $port is already booked by '$existing_project'" >&2
+        exit 1
+    fi
+
+    # Drop this project+service's previous port, so it never holds two.
+    local old_port
+    old_port=$(jq -r --arg p "$project" --arg s "$service" \
+        'to_entries | map(select(.value.project == $p and .value.service == $s)) | .[0].key // empty' \
+        "$REGISTRY")
+    if [[ -n "$old_port" && "$old_port" != "$port" ]]; then
+        jq --arg p "$old_port" 'del(.[$p])' "$REGISTRY" > "${REGISTRY}.tmp"
+        commit_registry
+    fi
+
+    jq --arg port "$port" --arg proj "$project" --arg svc "$service" --arg date "$TODAY" \
+        '. + {($port): {"project": $proj, "service": $svc, "booked": $date}}' \
+        "$REGISTRY" > "${REGISTRY}.tmp"
+    commit_registry
+    echo "$port"
+}
+
+cmd_free() {
+    local port="${1:-}"
+    require_port "$port"
+
+    lock
+
+    local project service
+    project=$(jq -r --arg p "$port" '.[$p].project // empty' "$REGISTRY")
+    if [[ -z "$project" ]]; then
+        echo "Port $port is not booked."
+        return
+    fi
+    service=$(jq -r --arg p "$port" '.[$p].service' "$REGISTRY")
+
+    jq --arg p "$port" 'del(.[$p])' "$REGISTRY" > "${REGISTRY}.tmp"
+    commit_registry
+    echo "Freed port $port (was: $project/$service)"
+}
+
+cmd_check() {
+    local port="${1:-}"
+    require_port "$port"
+
+    local project
+    project=$(jq -r --arg p "$port" '.[$p].project // empty' "$REGISTRY")
+    if [[ -n "$project" ]]; then
+        local service booked
+        service=$(jq -r --arg p "$port" '.[$p].service' "$REGISTRY")
+        booked=$(jq -r --arg p "$port" '.[$p].booked' "$REGISTRY")
+        echo "BOOKED: port $port -> $project/$service (since $booked)"
+    else
+        echo "AVAILABLE: port $port is free"
+        return 1
+    fi
+}
+
+[[ $# -ge 1 ]] || usage
+
+case "${1}" in
+    list)      cmd_list ;;
+    get)       shift; cmd_get "$@" ;;
+    set)       shift; cmd_set "$@" ;;
+    free)      shift; cmd_free "$@" ;;
+    check)     shift; cmd_check "$@" ;;
+    -h|--help|help) usage 0 ;;
+    -v|--version)   echo "port-book 1.0.0" ;;
+    *)         echo "port-book: unknown command '$1'" >&2; usage ;;
+esac

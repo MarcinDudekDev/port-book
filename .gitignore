@@ -1,0 +1,5 @@
+port-registry.json
+.port-registry.json
+*.port-registry.json
+*.lock/
+.DS_Store
