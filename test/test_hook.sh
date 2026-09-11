@@ -49,6 +49,10 @@ blocks "PORT constant assignment"    Write content 'PORT = 8129'
 blocks "localhost URL in config"     Write content 'upstream: http://localhost:8130'
 blocks "0.0.0.0 bind address"        Write content 'bind = "0.0.0.0:8131"'
 blocks "Edit new_string"             Edit  new_string 'app.listen(8132)'
+blocks "python -m http.server"       Bash  command 'python -m http.server 8080'
+blocks "python3 -m http.server"      Bash  command 'python3 -m http.server 8123'
+blocks "Flask-style port= kwarg"     Write content 'app.run(port=8124)'
+blocks "Go ListenAndServe"           Write content 'http.ListenAndServe(":8125", nil)'
 
 echo
 echo "  stays quiet when it should:"
@@ -61,7 +65,35 @@ quiet "editing the registry"         Write file_path '/home/u/.port-registry.jso
 quiet "well-known port 443"          Write content 'server.listen(443)'
 quiet "well-known port 5432"         Bash  command 'psql -h localhost -p 5432'
 quiet "a bare integer in code"       Write content 'timeout = 8123'
+quiet "http.server with a variable"  Bash  command 'python -m http.server "$PORT"'
+quiet "http.server in prose"         Write content 'The http.server module returned 404 errors.'
+quiet "http.server in a comment"     Write content '# see http.server for a quick static server. In production we had 9500 users.'
+quiet "man http.server pipeline"     Bash  command 'man http.server | grep 8000'
 quiet "empty input"                  Bash  command ''
+
+echo
+echo "  performance (no ReDoS):"
+# The old flag-eating pattern backtracked exponentially on runs of dashed
+# tokens — 24 of them took 16s through the real hook. A PreToolUse hook must
+# not hang, so this fires the worst case found: `python -m http.server` +
+# 30 dashed tokens + a trailing word, no port. Block or silence both pass;
+# only taking longer than 1s fails.
+redos_cmd="python -m http.server"
+for _ in $(seq 30); do redos_cmd="$redos_cmd --aaaa"; done
+redos_cmd="$redos_cmd done"
+payload=$(printf '{"tool_name":"Bash","tool_input":{"command":%s}}' \
+    "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$redos_cmd")")
+if python3 - "$GUARD" "$payload" <<'PY'
+import subprocess, sys
+try:
+    subprocess.run([sys.executable, sys.argv[1]], input=sys.argv[2],
+                   capture_output=True, text=True, timeout=1)
+except subprocess.TimeoutExpired:
+    sys.exit(1)
+PY
+then ok "30 dashed tokens after http.server return in <1s"
+else no "30 dashed tokens after http.server return in <1s" "hook exceeded the 1s timeout"
+fi
 
 echo
 echo "  advisory mode:"

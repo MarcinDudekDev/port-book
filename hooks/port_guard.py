@@ -50,6 +50,14 @@ BIND_PATTERNS = [
     r"localhost:(\d{2,5})",                            # bound-to URLs in configs
     r"127\.0\.0\.1:(\d{2,5})",
     r"0\.0\.0\.0:(\d{2,5})",
+    # python -m http.server 8000 — anchored on the module invocation so prose
+    # mentioning http.server stays quiet. Deliberately linear: no flag-eating,
+    # because a run of dashed tokens made the old pattern backtrack
+    # exponentially and hang the hook. The cost is that flags between the
+    # module and the port (e.g. --bind 127.0.0.1) are missed — accepted.
+    r"\bpython3?\s+-m\s+http\.server\s+(\d{2,5})\b",
+    r"\bport\s*=\s*(\d{2,5})\b",                       # app.run(port=8000)
+    r"ListenAndServe\(\s*\"[^\"]*:(\d{2,5})",          # http.ListenAndServe(":8000", nil)
 ]
 
 # Anything that is clearly consulting or updating the registry is exempt, or the
