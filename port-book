@@ -19,9 +19,6 @@ TODAY=$(date +%Y-%m-%d)
 
 command -v jq >/dev/null 2>&1 || { echo "port-book: jq is required (brew install jq)" >&2; exit 1; }
 
-mkdir -p "$(dirname "$REGISTRY")"
-[[ -f "$REGISTRY" ]] || echo '{}' > "$REGISTRY"
-
 # --- locking -----------------------------------------------------------------
 # mkdir is atomic on every POSIX filesystem; flock(1) is absent on macOS.
 # Without this, two concurrent `get` calls can hand out the same port.
@@ -56,6 +53,7 @@ require_port() {
 
 require_name() {
     [[ -n "$1" ]] || { echo "port-book: ${2} must not be empty" >&2; exit 2; }
+    [[ "$1" != -* ]] || { echo "port-book: ${2} must not start with '-': '$1'" >&2; exit 2; }
 }
 
 usage() {
@@ -109,6 +107,7 @@ cmd_list() {
 cmd_get() {
     local project="${1:-}" service="${2:-main}"
     require_name "$project" "project name"
+    require_name "$service" "service name"
 
     lock
 
@@ -146,6 +145,7 @@ cmd_set() {
     local port="${1:-}" project="${2:-}" service="${3:-main}"
     require_port "$port"
     require_name "$project" "project name"
+    require_name "$service" "service name"
 
     lock
 
@@ -212,13 +212,24 @@ cmd_check() {
 
 [[ $# -ge 1 ]] || usage
 
+# `-h|--help|help` — as the command, or as a subcommand's first argument — is a
+# request for usage, never a project or service name. Answer it before the
+# registry is even created so asking for help can never write anything.
+case "${1}" in
+    -h|--help|help) usage 0 ;;
+    list|get|set|free|check)
+        case "${2:-}" in -h|--help|help) usage 0 ;; esac ;;
+esac
+
+mkdir -p "$(dirname "$REGISTRY")"
+[[ -f "$REGISTRY" ]] || echo '{}' > "$REGISTRY"
+
 case "${1}" in
     list)      cmd_list ;;
     get)       shift; cmd_get "$@" ;;
     set)       shift; cmd_set "$@" ;;
     free)      shift; cmd_free "$@" ;;
     check)     shift; cmd_check "$@" ;;
-    -h|--help|help) usage 0 ;;
     -v|--version)   echo "port-book 1.0.0" ;;
     *)         echo "port-book: unknown command '$1'" >&2; usage ;;
 esac

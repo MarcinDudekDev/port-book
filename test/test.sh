@@ -75,6 +75,38 @@ eq "out-of-range port is rejected"              "port-book: '70000' is not a val
 out=$($PORT_BOOK get "" 2>&1 || true)
 eq "empty project name is rejected"             "port-book: project name must not be empty" "$out"
 
+# --- help and dash-prefixed names ---------------------------------------------
+# The bug this guards against: `get --help` used to book a project literally
+# named "--help". Help must print usage, exit 0, and never touch the registry.
+reg_before=$(cat "$PORT_BOOK_REGISTRY")
+
+out=$(PORT_BOOK_REGISTRY="$TMPDIR_TEST/help.json" $PORT_BOOK get --help); rc=$?
+eq "get --help exits zero"                      "0" "$rc"
+eq "get --help prints usage"                    "Usage: port-book <command> [args]" "${out%%$'\n'*}"
+eq "get --help creates no registry file"        "ok" "$([[ ! -f "$TMPDIR_TEST/help.json" ]] && echo ok)"
+
+out=$(PORT_BOOK_REGISTRY="$TMPDIR_TEST/h.json" $PORT_BOOK get -h); rc=$?
+eq "get -h exits zero"                          "0" "$rc"
+eq "get -h prints usage"                        "Usage: port-book <command> [args]" "${out%%$'\n'*}"
+eq "get -h creates no registry file"            "ok" "$([[ ! -f "$TMPDIR_TEST/h.json" ]] && echo ok)"
+
+out=$($PORT_BOOK get help); rc=$?
+eq "get help prints usage"                      "Usage: port-book <command> [args]" "${out%%$'\n'*}"
+
+out=$(PORT_BOOK_REGISTRY="$TMPDIR_TEST/sethelp.json" $PORT_BOOK set --help); rc=$?
+eq "set --help exits zero"                      "0" "$rc"
+eq "set --help prints usage"                    "Usage: port-book <command> [args]" "${out%%$'\n'*}"
+
+out=$($PORT_BOOK get --nope 2>&1); rc=$?
+eq "get --nope is rejected"                     "port-book: project name must not start with '-': '--nope'" "$out"
+eq "get --nope exits non-zero"                  "2" "$rc"
+
+out=$($PORT_BOOK get omega --svc 2>&1); rc=$?
+eq "dash-prefixed service is rejected"          "port-book: service name must not start with '-': '--svc'" "$out"
+eq "service rejection exits non-zero"           "2" "$rc"
+
+eq "help and rejections never write the registry" "$reg_before" "$(cat "$PORT_BOOK_REGISTRY")"
+
 # --- exhaustion --------------------------------------------------------------
 $PORT_BOOK get proj-a >/dev/null   # 9003 — last free port in range
 out=$($PORT_BOOK get proj-b 2>&1 | head -1 || true)
