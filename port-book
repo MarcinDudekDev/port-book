@@ -157,18 +157,12 @@ cmd_set() {
         exit 1
     fi
 
-    # Drop this project+service's previous port, so it never holds two.
-    local old_port
-    old_port=$(jq -r --arg p "$project" --arg s "$service" \
-        'to_entries | map(select(.value.project == $p and .value.service == $s)) | .[0].key // empty' \
-        "$REGISTRY")
-    if [[ -n "$old_port" && "$old_port" != "$port" ]]; then
-        jq --arg p "$old_port" 'del(.[$p])' "$REGISTRY" > "${REGISTRY}.tmp"
-        commit_registry
-    fi
-
+    # One write for the whole move: drop any port this project+service already
+    # holds, then book the new one. A crash can lose the move but never leave
+    # half of it behind.
     jq --arg port "$port" --arg proj "$project" --arg svc "$service" --arg date "$TODAY" \
-        '. + {($port): {"project": $proj, "service": $svc, "booked": $date}}' \
+        'with_entries(select(.value.project != $proj or .value.service != $svc))
+         + {($port): {"project": $proj, "service": $svc, "booked": $date}}' \
         "$REGISTRY" > "${REGISTRY}.tmp"
     commit_registry
     echo "$port"

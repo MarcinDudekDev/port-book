@@ -59,6 +59,23 @@ eq "set refuses to steal another project's port" \
 
 eq "set is idempotent for the owning project"   "9000" "$($PORT_BOOK set 9000 alpha main)"
 
+# --- set: a move is a single registry write -------------------------------------
+# The bug this guards against: `set` used to commit the delete of the old port
+# and the booking of the new port as two separate writes. A kill between them
+# left the project portless and the old number claimable by anyone.
+$PORT_BOOK set 5000 atomic svc >/dev/null
+$PORT_BOOK set 5001 atomic svc >/dev/null
+eq "registry is valid JSON after a move"        "ok" "$(jq -e . "$PORT_BOOK_REGISTRY" >/dev/null 2>&1 && echo ok)"
+eq "the move frees the old port"                "AVAILABLE: port 5000 is free" "$($PORT_BOOK check 5000 || true)"
+eq "the move books the new port" \
+   "BOOKED: port 5001 -> atomic/svc (since $(date +%Y-%m-%d))" \
+   "$($PORT_BOOK check 5001)"
+eq "a move leaves exactly one registry entry" \
+   "1" "$(jq --arg p atomic --arg s svc \
+        '[to_entries[] | select(.value.project == $p and .value.service == $s)] | length' \
+        "$PORT_BOOK_REGISTRY")"
+eq "no .tmp or .lock is left behind"            "ok" "$([[ ! -e "${PORT_BOOK_REGISTRY}.tmp" && ! -d "${PORT_BOOK_REGISTRY}.lock" ]] && echo ok)"
+
 # --- free --------------------------------------------------------------------
 eq "free releases and names the holder" \
    "Freed port 9002 (was: beta/main)" "$($PORT_BOOK free 9002)"
